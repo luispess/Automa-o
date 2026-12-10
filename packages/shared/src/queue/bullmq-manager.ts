@@ -12,52 +12,95 @@ export interface EnqueueTaskJobPayload {
   enqueuedAt: string;
 }
 
+export type TaskErrorCategory =
+  | "rate_limit_429"
+  | "transient_network"
+  | "policy_violation"
+  | "budget_exceeded"
+  | "invalid_input";
+
+export function classifyRetryStrategy(errorCategory: TaskErrorCategory): {
+  shouldRetry: boolean;
+  backoffMs: number;
+} {
+  switch (errorCategory) {
+    case "rate_limit_429":
+      return { shouldRetry: true, backoffMs: 5_000 };
+    case "transient_network":
+      return { shouldRetry: true, backoffMs: 1_500 };
+    case "policy_violation":
+    case "budget_exceeded":
+    case "invalid_input":
+      return { shouldRetry: false, backoffMs: 0 };
+  }
+}
+
+export function getAgentQueueName(agentId: string, tier: "light" | "heavy"): string {
+  return `automator:agent:${agentId}:${tier}`;
+}
+
 export class BullMQManager {
   private readonly connection: Redis;
-  public readonly lightQueue: Queue<EnqueueTaskJobPayload>;
-  public readonly heavyQueue: Queue<EnqueueTaskJobPayload>;
+  private readonly agentQueues = new Map<string, Queue<EnqueueTaskJobPayload>>();
+  private readonly defaultJobOptions: JobsOptions;
 
-  constructor(redisConfig: { url: string }) {
-    this.connection = new Redis(redisConfig.url, { maxRetriesPerRequest: null });
-    const defaultJobOptions: JobsOptions = {
+  constructor(redisConfig: { url: string; connection?: Redis }) {
+    this.connection =
+      redisConfig.connection ?? new Redis(redisConfig.url, { maxRetriesPerRequest: null });
+    this.defaultJobOptions = {
       attempts: 3,
       backoff: { type: "exponential", delay: 1000 },
       removeOnComplete: { count: 200 },
       removeOnFail: { count: 500 },
     };
-
-    this.lightQueue = new Queue<EnqueueTaskJobPayload>(LIGHT_QUEUE_NAME, {
-      connection: this.connection,
-      defaultJobOptions,
-    });
-
-    this.heavyQueue = new Queue<EnqueueTaskJobPayload>(HEAVY_QUEUE_NAME, {
-      connection: this.connection,
-      defaultJobOptions,
-    });
   }
 
-  async enqueueTask(payload: EnqueueTaskJobPayload): Promise<string> {
-    const target = payload.tier === "heavy" ? this.heavyQueue : this.lightQueue;
-    const job = await target.add("execute-task", payload, {
+  getOrCreateAgentQueue(agentId: string, tier: "light" | "heavy"): Queue<EnqueueTaskJobPayload> {
+    const queueName = getAgentQueueName(agentId, tier);
+    let existing = this.agentQueues.get(queueName);
+    if (!existing) {
+      existing = new Queue<EnqueueTaskJobPayload>(queueName, {
+        connection: this.connection,
+        defaultJobOptions: this.defaultJobOptions,
+      });
+      this.agentQueues.set(queueName, existing);
+    }
+    return existing;
+  }
+
+  async enqueueTask(payload: EnqueueTaskJobPayload): Promise<{ jobId: string; queueName: string }> {
+    const queueName = getAgentQueueName(payload.agentId, payload.tier);
+    const queue = this.getOrCreateAgentQueue(payload.agentId, payload.tier);
+    const job = await queue.add("execute-task", payload, {
       jobId: `task-${payload.taskId}`,
     });
-    return String(job.id ?? payload.taskId);
+    return {
+      jobId: String(job.id ?? payload.taskId),
+      queueName,
+    };
   }
 
-  async getQueueMetrics(): Promise<{
-    light: Record<string, number>;
-    heavy: Record<string, number>;
-  }> {
-    const [light, heavy] = await Promise.all([
-      this.lightQueue.getJobCounts("waiting", "active", "delayed", "failed", "completed"),
-      this.heavyQueue.getJobCounts("waiting", "active", "delayed", "failed", "completed"),
-    ]);
-    return { light, heavy };
+  async requeueWithBackoff(
+    payload: EnqueueTaskJobPayload,
+    errorCategory: TaskErrorCategory,
+    attemptNumber: number
+  ): Promise<{ requeued: boolean; delayMs: number }> {
+    const strategy = classifyRetryStrategy(errorCategory);
+    if (!strategy.shouldRetry) {
+      return { requeued: false, delayMs: 0 };
+    }
+    const delayMs = strategy.backoffMs * Math.pow(2, Math.max(0, attemptNumber - 1));
+    const queue = this.getOrCreateAgentQueue(payload.agentId, payload.tier);
+    await queue.add("execute-task", payload, {
+      jobId: `task-${payload.taskId}-retry-${attemptNumber}`,
+      delay: delayMs,
+    });
+    return { requeued: true, delayMs };
   }
 
   async closeAll(): Promise<void> {
-    await Promise.all([this.lightQueue.close(), this.heavyQueue.close()]);
+    await Promise.all(Array.from(this.agentQueues.values()).map((q) => q.close()));
+    this.agentQueues.clear();
     await this.connection.quit();
   }
 }

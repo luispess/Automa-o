@@ -5,19 +5,19 @@ const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 
 export class SecretBox {
-  private readonly key: Buffer;
+  readonly #key: Buffer;
 
   constructor(masterKeyHex: string) {
     const normalized = masterKeyHex.trim();
     if (!/^[0-9a-fA-F]{64}$/.test(normalized)) {
       throw new Error("INVALID_ENCRYPTION_MASTER_KEY: expected 64 hex chars (32 bytes)");
     }
-    this.key = Buffer.from(normalized, "hex");
+    this.#key = Buffer.from(normalized, "hex");
   }
 
   encrypt(plaintext: string): string {
     const iv = crypto.randomBytes(IV_LENGTH);
-    const cipher = crypto.createCipheriv(ALGORITHM, this.key, iv, { authTagLength: TAG_LENGTH });
+    const cipher = crypto.createCipheriv(ALGORITHM, this.#key, iv, { authTagLength: TAG_LENGTH });
     const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const authTag = cipher.getAuthTag();
     return `${iv.toString("base64")}:${authTag.toString("base64")}:${ciphertext.toString("base64")}`;
@@ -37,10 +37,18 @@ export class SecretBox {
       throw new Error("INVALID_ENCRYPTED_HEADER_LENGTH");
     }
 
-    const decipher = crypto.createDecipheriv(ALGORITHM, this.key, iv, { authTagLength: TAG_LENGTH });
+    const decipher = crypto.createDecipheriv(ALGORITHM, this.#key, iv, { authTagLength: TAG_LENGTH });
     decipher.setAuthTag(authTag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return decrypted.toString("utf8");
+  }
+
+  toJSON(): Record<string, string> {
+    return { type: "SecretBox", key: "[REDACTED]" };
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return "SecretBox { key: '[REDACTED]' }";
   }
 
   static fingerprint(secret: string): string {

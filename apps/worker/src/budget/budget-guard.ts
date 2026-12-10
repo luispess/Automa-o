@@ -10,6 +10,40 @@ export class BudgetExceededError extends Error {
 export class BudgetGuard {
   constructor(private readonly pool: Pool) {}
 
+  async assertWithinBudget(params: {
+    userId: string;
+    agentId: string;
+    estimatedAdditionalCostUsd?: number;
+    periodYm?: string;
+  }): Promise<{ spentUsd: number; monthlyBudgetUsd: number; remainingUsd: number }> {
+    const periodYm = params.periodYm ?? new Date().toISOString().slice(0, 7);
+
+    const agentRes = await this.pool.query<{ monthly_budget_usd: string }>(
+      "SELECT monthly_budget_usd::text FROM agents WHERE id = $1 AND user_id = $2",
+      [params.agentId, params.userId]
+    );
+    const monthlyBudgetUsd = Number(agentRes.rows[0]?.monthly_budget_usd ?? 0);
+
+    const usageRes = await this.pool.query<{ spent_usd: string }>(
+      "SELECT spent_usd::text FROM budget_usage WHERE user_id = $1 AND agent_id = $2 AND period_ym = $3",
+      [params.userId, params.agentId, periodYm]
+    );
+    const spentUsd = Number(usageRes.rows[0]?.spent_usd ?? 0);
+    const projected = spentUsd + (params.estimatedAdditionalCostUsd ?? 0);
+
+    if (monthlyBudgetUsd > 0 && projected > monthlyBudgetUsd) {
+      throw new BudgetExceededError(
+        `Monthly budget exceeded for agent ${params.agentId}: $${projected.toFixed(4)} > $${monthlyBudgetUsd.toFixed(2)}`
+      );
+    }
+
+    return {
+      spentUsd,
+      monthlyBudgetUsd,
+      remainingUsd: Math.max(0, monthlyBudgetUsd - spentUsd),
+    };
+  }
+
   async assertAndRecordUsage(params: {
     userId: string;
     agentId: string;
