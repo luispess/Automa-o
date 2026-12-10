@@ -1,71 +1,110 @@
-export class ApiClientError extends Error {
+export interface ApiClientOptions {
+  baseUrl?: string;
+  csrfToken?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
-  public readonly details?: Record<string, unknown>;
+  public readonly details?: unknown;
 
-  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
-    this.name = "ApiClientError";
+    this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
   }
 }
 
-function readCsrfCookie(): string {
-  if (typeof document === "undefined") return "";
-  const match = document.cookie
-    .split("; ")
-    .find((row) => row.startsWith("automator_csrf="));
-  return match ? decodeURIComponent(match.split("=")[1] ?? "") : "";
-}
+export class ControlPlaneApiClient {
+  private readonly baseUrl: string;
+  private readonly csrfToken?: string;
+  private readonly fetchImpl: typeof fetch;
 
-export async function apiRequest<T>(
-  url: string,
-  init: RequestInit & { maxRetries?: number } = {}
-): Promise<T> {
-  const method = (init.method ?? "GET").toUpperCase();
-  const isMutating = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
-  const maxRetries = isMutating ? 0 : (init.maxRetries ?? 2);
+  constructor(options: ApiClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+    this.csrfToken = options.csrfToken;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
 
-  let attempt = 0;
-  while (true) {
-    const headers = new Headers(init.headers);
-    if (!headers.has("Content-Type") && init.body) {
-      headers.set("Content-Type", "application/json");
-    }
-    if (isMutating) {
-      const csrf = readCsrfCookie();
-      if (csrf) headers.set("X-CSRF-Token", csrf);
+  private async request<T>(
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
     }
 
-    const res = await fetch(url, {
-      ...init,
+    if (method !== "GET" && this.csrfToken) {
+      headers["X-CSRF-Token"] = this.csrfToken;
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
       headers,
-      credentials: "same-origin",
+      credentials: "include",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
-    if (res.status === 401) {
-      if (typeof window !== "undefined") {
-        window.location.assign("/login");
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { raw: text };
       }
-      throw new ApiClientError(401, "UNAUTHORIZED", "Sessão expirada ou inválida");
     }
 
-    if (res.ok) {
-      return (await res.json()) as T;
+    if (!res.ok) {
+      throw new ApiError(
+        res.status,
+        String(parsed.code ?? `HTTP_${res.status}`),
+        String(parsed.message ?? res.statusText ?? "Request failed"),
+        parsed
+      );
     }
 
-    const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    const code = String(payload.error ?? `HTTP_${res.status}`);
-    const message = String(payload.message ?? `Request failed with status ${res.status}`);
+    return parsed as T;
+  }
 
-    if (res.status >= 500 && attempt < maxRetries) {
-      attempt++;
-      await new Promise((r) => setTimeout(r, 200 * Math.pow(2, attempt)));
-      continue;
-    }
+  listTasks(): Promise<{ tasks: Array<{ id: string; title: string; status: string }> }> {
+    return this.request("GET", "/api/v1/tasks");
+  }
 
-    throw new ApiClientError(res.status, code, message, payload);
+  createTask(payload: {
+    agentId: string;
+    title: string;
+    prompt: string;
+    declaredScope?: string[];
+  }): Promise<{ id: string; status: string }> {
+    return this.request("POST", "/api/v1/tasks", payload);
+  }
+
+  approveSkill(skillId: string): Promise<{ id: string; status: "approved" }> {
+    return this.request("POST", `/api/v1/skills/${encodeURIComponent(skillId)}/approve`, {});
+  }
+
+  rollbackSnapshot(
+    auditId: string,
+    options: { forceOverwrite?: boolean } = {}
+  ): Promise<{ restored: boolean; auditId: string }> {
+    return this.request("POST", `/api/v1/snapshots/${encodeURIComponent(auditId)}/rollback`, {
+      forceOverwrite: Boolean(options.forceOverwrite),
+    });
+  }
+
+  triggerKillSwitch(reason: string): Promise<{
+    cancelledTasksCount: number;
+    abortedStreamsCount: number;
+  }> {
+    return this.request("POST", "/api/v1/kill-switch", { reason });
   }
 }
