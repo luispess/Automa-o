@@ -1,0 +1,32 @@
+{
+  "name": "@automator/worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "1.0.6",
+    "@ai-sdk/google": "1.0.12",
+    "@ai-sdk/openai": "1.0.10",
+    "@automator/contracts": "workspace:*",
+    "@automator/shared": "workspace:*",
+    "ai": "4.0.19",
+    "bullmq": "5.34.3",
+    "ioredis": "5.4.2",
+    "pg": "8.13.1",
+    "ws": "8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "@types/pg": "8.11.10",
+    "@types/ws": "8.5.13",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2"
+  }
+}
